@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::continuation::{FunctionKey, FunctionRef, FunctionShape};
+use crate::continuation::{FunctionKey, FunctionRef, FunctionShape, Pending};
 
 /// The function a frame or closure runs: its chunk name and the lines its definition spans.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -112,6 +112,10 @@ pub struct Frame {
     pub locals: Vec<Local>,
     pub varargs: Vec<Value>,
     pub pending: Callee,
+    /// Which call of the frame's statement `pending` is, when the statement nests calls in the
+    /// last argument of another. A snapshot without it is outermost.
+    #[serde(default, skip_serializing_if = "Pending::is_outermost")]
+    pub pending_position: Pending,
     /// The locals that closures share through an upvalue cell.
     #[serde(default)]
     pub shared: Vec<SharedLocal>,

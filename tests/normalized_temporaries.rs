@@ -3,7 +3,8 @@
 //! which holds the table it builds. A frame suspended in a staged call has no pending value
 //! below its callee, so capture never meets an unnamed stack value. A frame suspended in the
 //! other two shapes has the outer callee, the earlier arguments or the new table pending below
-//! the call, and capture refuses it.
+//! the call, and `capture` refuses it. `capture_with_sources` accepts only the last-argument
+//! shape at the sites it certifies and still refuses the constructor (`tests/nested_sites.rs`).
 
 mod restore_support;
 

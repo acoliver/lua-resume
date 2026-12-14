@@ -27,11 +27,10 @@ mod build;
 mod check;
 mod error;
 mod frames;
-mod sources;
 
+pub use crate::sources::Sources;
 pub use check::{Refusal, check_restore};
 pub use error::RestoreError;
-pub use sources::Sources;
 
 use mlua::{Function, Lua, Thread, Value};
 

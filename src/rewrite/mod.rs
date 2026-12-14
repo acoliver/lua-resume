@@ -33,11 +33,13 @@ mod budget;
 mod check;
 mod expr;
 mod func;
+mod nested;
 mod stat;
 mod storage;
 mod walk;
 
 pub use check::check_normal_form;
+pub(crate) use nested::{SiteStatement, nested_site};
 pub(crate) use walk::has_call;
 
 use crate::compiled::Compiled;

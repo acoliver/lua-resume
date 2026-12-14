@@ -15,6 +15,15 @@
 //! [`capture_all`] captures several coroutines and named data roots as one graph, so values
 //! they share stay shared after a restore.
 //!
+//! A frame suspended inside the last argument of a call, as in `return select(2, WaitMsg(x))`,
+//! has the outer callee and the leading arguments on its stack below the inner call. Capture
+//! refuses those unnamed values unless the host passes its trusted normalized [`Sources`] to
+//! [`capture_with_sources`] or [`capture_all_with_sources`]. For the one statement shape the
+//! sources certify (see [`nested_site_prefix`](crate::continuation::nested_site_prefix)) the
+//! exact registers are accepted and [`Frame::pending_position`] records that the inner call
+//! was the pending one. The names of loaded chunks must identify the loaded source for the
+//! life of the state, because only the chunk name ties a frame to its certified site.
+//!
 //! Capture refuses, with an error that names the path to the value: a coroutine that is not
 //! suspended in a yielding native function, a native frame below the top other than a `pcall`
 //! or `xpcall` between two Lua frames (saved as the pending call of the outer frame, with the
@@ -45,6 +54,7 @@ use std::collections::{HashMap, HashSet};
 
 use mlua::{Lua, Thread};
 
+use crate::sources::Sources;
 pub(crate) use origins::{
     Origin, register as register_origin, register_protector, register_relocation,
 };
@@ -62,6 +72,26 @@ pub fn capture(
     capture_all(lua, debug, &[], std::slice::from_ref(thread), permanents)
 }
 
+/// [`capture`] that also accepts a frame suspended in the inner call of a nested last-argument
+/// call at a site `sources` certifies. Only a host that loaded the normalized chunks itself
+/// may pass them: see the module documentation.
+pub fn capture_with_sources(
+    lua: &Lua,
+    debug: &Debug,
+    thread: &Thread,
+    permanents: &Permanents,
+    sources: &Sources,
+) -> Result<Snapshot, CaptureError> {
+    capture_all_with_sources(
+        lua,
+        debug,
+        &[],
+        std::slice::from_ref(thread),
+        permanents,
+        sources,
+    )
+}
+
 /// Captures `threads`, each suspended in a yielding native function called from normalized
 /// code, and the named data `roots`, as one graph. A table, closure, upvalue cell or coroutine
 /// reached from several threads or roots is captured once, so a restore keeps it shared.
@@ -75,7 +105,29 @@ pub fn capture_all(
     threads: &[Thread],
     permanents: &Permanents,
 ) -> Result<Snapshot, CaptureError> {
-    let mut capturer = Capturer::new(lua, debug, permanents)?;
+    capture_graph(lua, debug, (roots, threads), permanents, None)
+}
+
+/// [`capture_all`] that also accepts the frames [`capture_with_sources`] accepts.
+pub fn capture_all_with_sources(
+    lua: &Lua,
+    debug: &Debug,
+    roots: &[(&str, mlua::Value)],
+    threads: &[Thread],
+    permanents: &Permanents,
+    sources: &Sources,
+) -> Result<Snapshot, CaptureError> {
+    capture_graph(lua, debug, (roots, threads), permanents, Some(sources))
+}
+
+fn capture_graph(
+    lua: &Lua,
+    debug: &Debug,
+    (roots, threads): (&[(&str, mlua::Value)], &[Thread]),
+    permanents: &Permanents,
+    sources: Option<&Sources>,
+) -> Result<Snapshot, CaptureError> {
+    let mut capturer = Capturer::new(lua, debug, permanents, sources)?;
     for (index, thread) in threads.iter().enumerate() {
         let label = if threads.len() == 1 {
             "thread".to_owned()
@@ -106,6 +158,9 @@ struct Capturer<'a> {
     lua: &'a Lua,
     debug: &'a Debug,
     permanents: &'a Permanents,
+    /// The trusted normalized chunks that certify nested last-argument sites, if the host gave
+    /// them.
+    sources: Option<&'a Sources>,
     yield_function: usize,
     /// The addresses of the host's `pcall` and `xpcall`.
     pcall_function: usize,
@@ -134,6 +189,7 @@ impl<'a> Capturer<'a> {
         lua: &'a Lua,
         debug: &'a Debug,
         permanents: &'a Permanents,
+        sources: Option<&'a Sources>,
     ) -> Result<Self, CaptureError> {
         let coroutine: Option<mlua::Table> = lua.globals().get("coroutine")?;
         let yield_function = match coroutine {
@@ -146,6 +202,7 @@ impl<'a> Capturer<'a> {
             lua,
             debug,
             permanents,
+            sources,
             yield_function,
             pcall_function: native_address(lua, permanents, "pcall"),
             xpcall_function: native_address(lua, permanents, "xpcall"),
