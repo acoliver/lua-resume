@@ -26,10 +26,12 @@ mod path;
 mod resume;
 mod site;
 
+use std::num::NonZeroUsize;
+
 use crate::syntax::ast::{Block, Expr, Stat, StatKind};
 use crate::syntax::{OperatorHooks, parse, print_with};
 pub use needs::needed_upvalues;
-use path::{find_function, find_site, scope_at};
+use path::{find_function, find_site, scope_at, site_statement};
 pub use site::Pending;
 
 /// Why a continuation cannot be generated.
@@ -82,9 +84,9 @@ impl From<FunctionKey> for FunctionRef {
 }
 
 /// Generates the chunk source of the continuation of `function` at call site `site`, for a
-/// frame suspended in the outermost call of the site statement, which is what capture and
-/// import produce. `locals` are the names of the saved locals and `upvalues` those of the
-/// function.
+/// frame suspended in the outermost call of the site statement, which is what import produces
+/// and what capture produces except at a site [`nested_site_prefix`] certifies. `locals` are
+/// the names of the saved locals and `upvalues` those of the function.
 /// For each name in `shared`, the continuation stores a function that has that local as its
 /// only upvalue in `__lr_v.cells`, just before the pending call. The host joins the closures
 /// that share the local's cell to it with `debug.upvaluejoin`.
@@ -327,4 +329,57 @@ pub fn site_scope(
         locals: scope.names,
         in_return: scope.in_return,
     })
+}
+
+/// A nested last-argument call site whose inner call leaves a known layout on the stack. See
+/// [`nested_site`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NestedSite {
+    /// The registers below the inner call: the outer callee and each leading argument.
+    pub prefix: NonZeroUsize,
+    /// The generated `__lrN` locals among those registers, in register order. A frame that waits
+    /// in the inner call has to save them, because its continuation reads them to evaluate the
+    /// outer callee and arguments again.
+    pub operands: Vec<String>,
+}
+
+/// What a frame suspended in the inner call of `function` at `site` leaves on its stack, when
+/// the site is a nested last-argument call that capture and restore can treat that way, and
+/// `None` for every other site, function that is missing and unknown site. See
+/// [`Pending::Innermost`].
+///
+/// The count is `1 + leading arguments`: the outer callee and each argument before the inner
+/// call. A site is eligible when its statement is a call, a sole `return` value, a `local`
+/// with one initializer or an assignment of one value to a local; the value is a plain call of
+/// a generated `__lrN` local (an outer method call is already lowered to that form by
+/// normalization); its leading arguments are `__lrN` locals or literals; its last argument is
+/// a plain call that has no call inside it. The `__lrN` locals must be in scope at the site.
+///
+/// The certificate discards stack values, so it needs the function itself and not a guess:
+/// the function's lines must be defined by exactly one function of `chunk`. Only the lines of
+/// `function` are used; its shape is not, because the shape of the tree's function is an
+/// estimate that can differ from the loaded function's.
+pub fn nested_site(
+    chunk: &Block,
+    function: impl Into<FunctionRef>,
+    site: u32,
+) -> Option<NestedSite> {
+    let key = function.into().key;
+    let body = find_function(chunk, key.into()).ok()?;
+    let steps = find_site(&body.body, site)?;
+    let scope = scope_at(body, &steps);
+    let found = crate::rewrite::nested_site(site_statement(&body.body, &steps)?, &scope.names)?;
+    Some(NestedSite {
+        prefix: found.prefix,
+        operands: found.operands.into_iter().map(str::to_owned).collect(),
+    })
+}
+
+/// The register count of [`nested_site`], without the operand names.
+pub fn nested_site_prefix(
+    chunk: &Block,
+    function: impl Into<FunctionRef>,
+    site: u32,
+) -> Option<NonZeroUsize> {
+    nested_site(chunk, function, site).map(|found| found.prefix)
 }

@@ -9,8 +9,9 @@ use crate::capture::{
     register_relocation,
 };
 use crate::continuation::{
-    Continuation, ContinuationError, Pending, continuation_hooked, defines_function,
+    Continuation, ContinuationError, Pending, continuation_hooked, defines_function, nested_site,
 };
+use crate::syntax::ast::Block;
 
 impl Restorer<'_> {
     /// Installs the frames of every suspended coroutine and runs each to its innermost call.
@@ -149,6 +150,9 @@ impl Restorer<'_> {
             .sources
             .get(&id.chunk)
             .ok_or_else(|| RestoreError::UnknownChunk(id.chunk.clone()))?;
+        if frame.pending_position == Pending::Innermost {
+            check_inner_call(frame, tree)?;
+        }
         let locals: Vec<String> = frame
             .locals
             .iter()
@@ -158,7 +162,7 @@ impl Restorer<'_> {
         let made = continuation_hooked(
             tree,
             id.function_ref(),
-            (frame.site, Pending::Outermost),
+            (frame.site, frame.pending_position),
             (&locals, &upvalue_names(data), &shared),
             self.sources.hooks(),
         )
@@ -204,6 +208,35 @@ impl Restorer<'_> {
             register_relocation(self.lua, at(moved.generated), &at(moved.original));
         }
         Ok(())
+    }
+}
+
+/// Checks that the source still has the nested last-argument call an `Innermost` frame waits
+/// in, and that the frame holds the generated locals the continuation of its inner call reads
+/// to evaluate the outer callee and the leading arguments. A missing one would be read as a
+/// global or an unrelated local.
+fn check_inner_call(frame: &Frame, tree: &Block) -> Result<(), RestoreError> {
+    let id = &frame.function;
+    let changed = |reason: String| RestoreError::SourceChanged {
+        function: format!("{}:{}-{}", id.chunk, id.line, id.end_line),
+        reason,
+    };
+    let site = nested_site(tree, id.function_ref(), frame.site).ok_or_else(|| {
+        changed(format!(
+            "the save waits in the inner call of a nested last-argument call at site {}, and the source has no such call there",
+            frame.site
+        ))
+    })?;
+    let missing = site
+        .operands
+        .iter()
+        .find(|name| !frame.locals.iter().any(|local| &local.name == *name));
+    match missing {
+        Some(name) => Err(changed(format!(
+            "the save waits in the inner call at site {}, whose continuation reads the saved local `{name}`, and the save has no such local",
+            frame.site
+        ))),
+        None => Ok(()),
     }
 }
 

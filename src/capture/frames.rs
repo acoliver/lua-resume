@@ -1,6 +1,7 @@
 //! Reading the frames of one suspended coroutine.
 
 use std::collections::{HashMap, VecDeque};
+use std::num::NonZeroUsize;
 
 use mlua::{Thread, ThreadStatus};
 
@@ -10,15 +11,43 @@ use super::path::Path;
 use super::{
     Callee, CaptureError, Capturer, Frame, FunctionId, Local, Origin, Shape, ThreadData, Value,
 };
-use crate::continuation::FunctionShape;
+use crate::continuation::{FunctionShape, Pending, nested_site_prefix};
 
 const SITE: &str = crate::rewrite::SITE;
 const CONTINUATION_PARAMS: usize = 3;
 /// The name Lua gives the hidden registers of a `for` loop.
 const FOR_STATE: &str = "(for state)";
+/// The name Lua gives a stack slot above the active locals.
+const TEMPORARY: &str = "(temporary)";
 
 /// A local found on the stack: its index, name, value and path.
 type Found = (i64, String, mlua::Value, Path);
+
+/// What is expected on the stack of a frame besides its named locals.
+struct Layout<'a> {
+    /// The function the frame runs, which certifies nested sites.
+    function: &'a FunctionId,
+    /// The number of dead `(temporary)` slots the frame's vararg callee leaves above its
+    /// locals.
+    hidden: usize,
+    /// The names of the locals a restored frame was built with.
+    saved: Option<&'a [String]>,
+}
+
+/// The slots of a frame: its named locals and the `(temporary)` slots above them.
+struct Stack {
+    named: Vec<Found>,
+    suffix: usize,
+}
+
+/// What reading a frame's stack found.
+struct Read {
+    locals: Vec<Local>,
+    /// The stack index of each local.
+    slots: Vec<i64>,
+    site: Option<u32>,
+    position: Pending,
+}
 
 /// Keeps, for each name the restored frame was built with, the last as many copies as the
 /// frame declared, in the order of `saved`. A re-entered loop declares the loop variable and
@@ -246,9 +275,13 @@ impl Capturer<'_> {
         let running = origin.map_or(&info.func, |origin| &origin.closure);
         let function = self.identify(&self.debug.function(running)?, path)?;
         let closure = self.closure(running, path)?;
-        let saved = origin.map(|origin| origin.locals.as_slice());
-        let (locals, slots) = self.locals(thread, level, (hidden, saved), path)?;
-        let site = site_of(&locals).ok_or_else(|| CaptureError::NotNormalized {
+        let layout = Layout {
+            function: &function,
+            hidden,
+            saved: origin.map(|origin| origin.locals.as_slice()),
+        };
+        let read = self.locals((thread, level), &layout, path)?;
+        let site = read.site.ok_or_else(|| CaptureError::NotNormalized {
             path: path.render(),
         })?;
         let varargs = if info.vararg {
@@ -262,12 +295,13 @@ impl Capturer<'_> {
             site,
             line: origin.map_or(info.current_line, |origin| origin.line),
             tail_call: origin.map_or(info.tail_call, |origin| origin.tail_call),
-            locals,
+            locals: read.locals,
             varargs,
             pending,
+            pending_position: read.position,
             shared: Vec::new(),
         };
-        Ok((frame, slots))
+        Ok((frame, read.slots))
     }
 
     /// Queues the frames of `thread` (innermost first) for the search for shared locals.
@@ -368,57 +402,92 @@ impl Capturer<'_> {
         }
     }
 
-    /// The named locals of a frame and the stack index of each. `hidden` is the number of dead
-    /// `(temporary)` slots the frame's vararg callee leaves above its locals; other unnamed
-    /// slots are refused, except the loop state Lua keeps for `for`, which the normalized
-    /// locals replace. `saved` names the locals a restored frame was built with: the
-    /// continuation declares its own copies of loop locals, so the live one is the last.
+    /// The named locals of a frame, the stack index of each and the call the frame waits in.
+    /// Unnamed slots are refused unless they are exactly the ones a call leaves above the
+    /// locals, see [`Layout`]. The loop state Lua keeps for `for` is skipped because the
+    /// normalized locals replace it. A restored frame's continuation declares its own copies
+    /// of loop locals, so the live one is the last.
     fn locals(
         &mut self,
-        thread: &Thread,
-        level: i64,
-        (hidden, saved): (usize, Option<&[String]>),
+        (thread, level): (&Thread, i64),
+        layout: &Layout<'_>,
         path: &Path,
-    ) -> Result<(Vec<Local>, Vec<i64>), CaptureError> {
-        let mut found = Vec::new();
-        let mut skipped = 0;
+    ) -> Result<Read, CaptureError> {
+        let Stack { mut named, suffix } = self.scan((thread, level), layout.saved, path)?;
+        if let Some(saved) = layout.saved {
+            named = live_copies(named, saved);
+        }
+        let site = raw_site_of(&named);
+        // Only a surplus beyond the dead vararg copies can need a certificate.
+        let certified = site
+            .filter(|_| suffix > layout.hidden)
+            .and_then(|site| self.certified(layout.function, site));
+        let position = position_of(suffix, layout.hidden, certified).ok_or_else(|| {
+            if suffix < layout.hidden {
+                CaptureError::Unnamed {
+                    path: path.render(),
+                    name: TEMPORARY.to_owned(),
+                }
+            } else {
+                unnamed_temporary(path)
+            }
+        })?;
+        let mut locals = Vec::new();
+        let mut slots = Vec::new();
+        for (index, name, value, here) in named {
+            let value = self.value(&value, &here)?;
+            locals.push(Local { name, value });
+            slots.push(index);
+        }
+        Ok(Read {
+            locals,
+            slots,
+            site,
+            position,
+        })
+    }
+
+    /// The named slots of a frame and the number of `(temporary)` slots above them. A
+    /// temporary below a named slot, or any other unnamed slot, is refused.
+    fn scan(
+        &self,
+        (thread, level): (&Thread, i64),
+        saved: Option<&[String]>,
+        path: &Path,
+    ) -> Result<Stack, CaptureError> {
+        let mut named = Vec::new();
+        let mut suffix = 0;
         let mut index = 0;
         while let Some((name, value)) = self.debug.local(thread, level, index + 1)? {
             index += 1;
-            if name == "(temporary)" && skipped < hidden {
-                skipped += 1;
+            if name == TEMPORARY {
+                suffix += 1;
                 continue;
+            }
+            if suffix > 0 {
+                return Err(unnamed_temporary(path));
             }
             if name == FOR_STATE || (saved.is_some() && is_continuation_local(&name)) {
                 continue;
             }
             let here = path.child(format!("local `{name}`"));
-            if name.starts_with('(') || skipped > 0 {
+            if name.starts_with('(') {
                 return Err(CaptureError::Unnamed {
                     path: here.render(),
                     name,
                 });
             }
             self.refuse_to_be_closed(&value, &here)?;
-            found.push((index, name, value, here));
+            named.push((index, name, value, here));
         }
-        if skipped != hidden {
-            return Err(CaptureError::Unnamed {
-                path: path.render(),
-                name: "(temporary)".to_owned(),
-            });
-        }
-        if let Some(saved) = saved {
-            found = live_copies(found, saved);
-        }
-        let mut locals = Vec::new();
-        let mut slots = Vec::new();
-        for (index, name, value, here) in found {
-            let value = self.value(&value, &here)?;
-            locals.push(Local { name, value });
-            slots.push(index);
-        }
-        Ok((locals, slots))
+        Ok(Stack { named, suffix })
+    }
+
+    /// The number of operand registers the normalized source of `function` certifies at `site`
+    /// below its inner call, if the host gave sources and the site is eligible.
+    fn certified(&self, function: &FunctionId, site: u32) -> Option<NonZeroUsize> {
+        let tree = self.sources?.get(&function.chunk)?;
+        nested_site_prefix(tree, function.function_ref(), site)
     }
 
     fn varargs(
@@ -457,10 +526,11 @@ impl Capturer<'_> {
     }
 }
 
-/// Locals a generated continuation declares besides the frame's saved locals: its parameters
-/// and the first-iteration flags and saved control values of re-entered loops.
+/// Locals a generated continuation declares besides the frame's saved locals: its parameters,
+/// the guard that keeps a waiting `return` from becoming a tail call, and the first-iteration
+/// flags and saved control values of re-entered loops.
 fn is_continuation_local(name: &str) -> bool {
-    matches!(name, "__lr_v" | "__lr_next" | "__lr_unpack")
+    matches!(name, "__lr_v" | "__lr_next" | "__lr_unpack" | "__lr_keep")
         || name.starts_with("__lr_first")
         || name.starts_with("__lr_var")
 }
@@ -484,12 +554,33 @@ fn wrap(frames: Vec<Frame>) -> ThreadData {
     ThreadData::Suspended { frames }
 }
 
-fn site_of(locals: &[Local]) -> Option<u32> {
-    locals
+/// The call a frame waits in, from the number of `(temporary)` slots above its locals. The
+/// `hidden` ones are dead copies a vararg callee leaves. Beyond them the frame has nothing
+/// left to evaluate when it waits in the outermost call, and exactly the `certified` operand
+/// registers when it waits in the inner call of a certified nested site. Any other count, a
+/// maximum or a part of one, is not a layout anything vouches for.
+fn position_of(suffix: usize, hidden: usize, certified: Option<NonZeroUsize>) -> Option<Pending> {
+    match suffix.checked_sub(hidden)? {
+        0 => Some(Pending::Outermost),
+        extra if certified.is_some_and(|count| count.get() == extra) => Some(Pending::Innermost),
+        _ => None,
+    }
+}
+
+fn unnamed_temporary(path: &Path) -> CaptureError {
+    CaptureError::Unnamed {
+        path: path.child(format!("local `{TEMPORARY}`")).render(),
+        name: TEMPORARY.to_owned(),
+    }
+}
+
+/// The site number in the frame's `__lrs`, read from the stack before anything is saved.
+fn raw_site_of(named: &[Found]) -> Option<u32> {
+    named
         .iter()
-        .find(|local| local.name == SITE)
-        .and_then(|local| match local.value {
-            Value::Integer(site) => u32::try_from(site).ok(),
+        .find(|(_, name, _, _)| name == SITE)
+        .and_then(|(_, _, value, _)| match value {
+            mlua::Value::Integer(site) => u32::try_from(*site).ok(),
             _ => None,
         })
 }
@@ -498,5 +589,27 @@ fn describe(info: &Info) -> String {
     match &info.name {
         Some(name) => format!("{} function `{name}`", info.what),
         None => format!("{} function", info.what),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn position(suffix: usize, hidden: usize, certified: usize) -> Option<Pending> {
+        position_of(suffix, hidden, NonZeroUsize::new(certified))
+    }
+
+    #[test]
+    fn only_the_vararg_copies_or_the_certified_count_beyond_them_is_accepted() {
+        assert_eq!(position(0, 0, 0), Some(Pending::Outermost));
+        assert_eq!(position(5, 5, 2), Some(Pending::Outermost));
+        assert_eq!(position(2, 0, 2), Some(Pending::Innermost));
+        assert_eq!(position(7, 5, 2), Some(Pending::Innermost));
+        // Too few, too many, a sub-range of the surplus and an uncertified site.
+        assert_eq!(position(4, 5, 2), None);
+        assert_eq!(position(8, 5, 2), None);
+        assert_eq!(position(6, 5, 2), None);
+        assert_eq!(position(2, 0, 0), None);
     }
 }

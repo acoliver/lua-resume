@@ -4,7 +4,7 @@ use super::locals::bind;
 use super::model::{ImportChunk, SavedFrame, SavedThread, status};
 use super::{ImportError, Importer};
 use crate::capture::{Callee, Frame, FunctionId, Value};
-use crate::continuation::{FunctionKey, site_scope};
+use crate::continuation::{FunctionKey, Pending, site_scope};
 use crate::lua53::Proto;
 use crate::lua53::frame::{FrameError, MapError, map_frame, vararg_slots};
 use crate::lua53::op::CallKind;
@@ -125,6 +125,8 @@ impl Importer<'_> {
             varargs: mapped.shape.varargs,
             // Replaced by the caller once it has looked at the callee.
             pending: Callee::Native(String::new()),
+            // A Lua 5.3 frame with pending temporaries is refused, so none waits in an inner call.
+            pending_position: Pending::Outermost,
             shared: Vec::new(),
         };
         Ok((frame, slot))

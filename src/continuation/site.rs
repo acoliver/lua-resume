@@ -33,15 +33,25 @@ fn next_call(line: u32) -> Call {
 
 /// Which call of a statement a suspended frame waits in, when calls are nested in the
 /// arguments of another call.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Pending {
     /// The outermost call. Its arguments were evaluated before the frame suspended, so the
     /// callee's frame holds them and nothing of the statement remains to be evaluated. The
     /// callee, the arguments and any nested call are all gone from the continuation.
+    #[default]
     Outermost,
     /// A call that contains no other call. The continuation evaluates the outer callee and the
     /// arguments after it, so the snapshot has to hold them in the `__lrN` temporaries.
     Innermost,
+}
+
+impl Pending {
+    /// Whether this is the default, which a snapshot leaves out.
+    // serde's `skip_serializing_if` hands the field by reference.
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    pub(crate) fn is_outermost(&self) -> bool {
+        *self == Self::Outermost
+    }
 }
 
 /// Replaces the call a suspended frame waits in. Returns the count.

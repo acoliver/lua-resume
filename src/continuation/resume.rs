@@ -4,7 +4,16 @@ use super::ContinuationError;
 use super::loops::{numeric_for, repeat_loop, while_loop};
 use super::path::{Step, inner_blocks};
 use super::site::{Pending, site_return, site_stat};
+use super::snippet;
 use crate::syntax::ast::{Block, Stat, StatKind};
+
+/// A to-be-closed local in scope of the `return` that waits in its outermost call. Lua turns
+/// `return f()` into a tail call, which replaces the continuation's frame with `f`'s. That is
+/// right for a Lua function that tail called, but the frame is still there in the original when
+/// the call is to a C function, such as `pcall`, which the restore wraps in a Lua function.
+/// A to-be-closed variable in scope makes the compiler emit a plain call instead. Its value is
+/// nil, so nothing is ever closed, and capture skips it like the other continuation locals.
+const KEEP_FRAME: &str = "local __lr_keep <close> = nil";
 
 /// The statements that finish `block`, entered at the step `steps[depth]`.
 pub(super) fn resume_block(
@@ -22,6 +31,9 @@ pub(super) fn resume_block(
     } else if step.index == block.stats.len() {
         let call = block.ret.as_ref().expect("the step names a return");
         entered.extend(binds.iter().cloned());
+        if pending == Pending::Outermost {
+            entered.extend(snippet(KEEP_FRAME));
+        }
         ret = Some(site_return(call, pending)?);
     } else {
         entered.extend(binds.iter().cloned());

@@ -1,4 +1,5 @@
-//! The trusted source a restore generates code from.
+//! The host's trusted normalized source: a restore generates code from it, and a capture that
+//! is given it checks call sites against it.
 
 use std::collections::HashMap;
 

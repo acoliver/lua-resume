@@ -2,6 +2,7 @@
 
 use super::find::{Found, locate};
 use super::{ContinuationError, FunctionRef};
+use crate::rewrite::SiteStatement;
 use crate::syntax::ast::{Block, Expr, FuncBody, Stat, StatKind};
 
 /// A step from a block into the statement at `index`; `branch` selects an `if` arm. An
@@ -69,6 +70,20 @@ pub(super) fn find_site(block: &Block, site: u32) -> Option<Vec<Step>> {
         }
     }
     None
+}
+
+/// The statement a call site stands at: the one after the marker, which `steps` lead to.
+pub(super) fn site_statement<'a>(body: &'a Block, steps: &[Step]) -> Option<SiteStatement<'a>> {
+    let (last, enclosing) = steps.split_last()?;
+    let mut block = body;
+    for step in enclosing {
+        let stat = block.stats.get(step.index)?;
+        block = inner_blocks(stat).get(step.branch).copied()?;
+    }
+    match block.stats.get(last.index) {
+        Some(stat) => Some(SiteStatement::Stat(stat)),
+        None => block.ret.as_ref().map(SiteStatement::Return),
+    }
 }
 
 /// The locals in scope at a call site, in declaration order, as the continuation of the site
